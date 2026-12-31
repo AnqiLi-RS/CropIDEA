@@ -17,21 +17,13 @@ var ESA = ee.ImageCollection("ESA/WorldCover/v200").filterBounds(table).max().cl
 var srcFolder = 'projects/lulc-datase/assets/LULC_HuangXin/';
 var CLCD = ee.Image(srcFolder+'CLCD_v01_'+year).clip(table).eq(1).multiply(100).rename('CLCD');
 var Landuse=CLCD.add(ESRI).add(ESA).divide(3).gte(50)
-var pixelSum = ee.Image(1).clip(studyArea).reduceRegion({
-  reducer: ee.Reducer.sum(),
-  geometry: studyArea.geometry(),
-  scale: 10,
-  maxPixels: 1e13
-});
-
-print('Total Pixel Sum:', pixelSum);
 
 //--------------------Data preparation--------------------
 var standardBands = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12',
                      'AOT', 'WVP', 'SCL', 'TCI_R', 'TCI_G', 'TCI_B', 'MSK_CLDPRB', 'MSK_SNWPRB',
                      'QA10', 'QA20', 'QA60', 'MSK_CLASSI_OPAQUE', 'MSK_CLASSI_CIRRUS', 'MSK_CLASSI_SNOW_ICE']
 var S2_Filtered =  ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterDate(startDate,endDate)
-.filterBounds(studyArea).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20)).select(standardBands);
+.filterBounds(studyArea).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 50)).select(standardBands);
 var crs_string = S2_Filtered.first().select('B2').projection().crs().getInfo()
 print (crs_string)
 var S2_noCloud = S2_Filtered.map(cloud_mask)
@@ -57,13 +49,25 @@ var Maize = S2_peakIndex.select('NDCI')
 .float().rename('Maize').clip(studyArea);
 Map.addLayer(S2_peakIndex.select('NDCI'),{min:0.0, max:1.0, palette:['FFFFFF','2E8B57']},'Maize')
 
-// Export continuous transplanting-window indices for local mixture modeling.
-var riceIndices = S2_Index.filterDate(RiceTransStart, RiceTransEnd)
-    .select(['CIEX', 'CIEY']).median();
-var crop = Maize.addBands(Soybean)
-    .addBands(riceIndices.select('CIEY').rename('Paddy'))
-    .addBands(riceIndices)
-var ClassBand = crop.multiply(10000).toInt16().mask(Landuse).clip(studyArea)
+// Both coordinates must meet their bounds on the same date.
+var riceWindow = S2_Index.filterDate(RiceTransStart, RiceTransEnd);
+var Paddy = riceWindow.map(function(image) {
+  var x = image.select('CIEX');
+  var y = image.select('CIEY');
+  var paddyX = x.gte(0.235).and(x.lte(0.346));
+  var paddyY = y.gte(0.300).and(y.lte(0.500));
+  return paddyX.and(paddyY).rename('Paddy')
+      .addBands(x.updateMask(paddyX))
+      .addBands(y.updateMask(paddyY));
+}).max().unmask(0).clip(studyArea);
+
+// Scale continuous indices only. Paddy and Cropland use literal 0/1 values.
+var ClassBand = Maize.addBands(Soybean).multiply(10000)
+    .addBands(Paddy.select('Paddy'))
+    .addBands(Paddy.select(['CIEX', 'CIEY']).multiply(10000))
+    .addBands(Landuse.rename('Cropland'))
+    .toInt16().updateMask(Landuse).clip(studyArea);
+
 // Annual satellite embeddings.
 var image1 = ee.ImageCollection('GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL').filterDate(ee.Date.fromYMD(year, 1, 1), ee.Date.fromYMD(ee.Number(year).add(1), 1, 1)).filterBounds(studyArea)
       .median().clip(studyArea).multiply(10000).int16().mask(Landuse)
@@ -88,7 +92,7 @@ print('Width (next power of 2):', widthPowerOfTwo);
 print('Height (next power of 2):', heightPowerOfTwo);
 
 Export.image.toDrive({
-  "image": ClassBand.addBands(Landuse).mask(Landuse).clip(studyArea).toInt16(),
+  "image": ClassBand,
   "description":region.cat('_Index').getInfo(),
   "folder":"CropMapping_GSE_img",
   'region':studyArea.geometry().bounds(),
@@ -126,7 +130,8 @@ function LinearInterpol(series) {
   images = images.set(0, head).set(count.subtract(1), tail);
   var dated = images.map(function(item) {
     var image = ee.Image(item).float();
-    var day = ee.Image.constant(image.date().difference(ee.Date('1970-01-01'), 'day'));
+    // Cast date constants to a common type before reducing the collection.
+    var day = ee.Image.constant(image.date().difference(ee.Date('1970-01-01'), 'day')).toFloat();
     return image.addBands(day.updateMask(image.select(0).gt(-10000)).rename('DOY'));
   });
   var datedNames = names.add('DOY');
@@ -137,7 +142,7 @@ function LinearInterpol(series) {
         .reduce(ee.Reducer.lastNonNull()).rename(datedNames);
     var next = ee.ImageCollection.fromImages(dated.slice(i))
         .reduce(ee.Reducer.firstNonNull()).rename(datedNames);
-    var day = ee.Image.constant(current.date().difference(ee.Date('1970-01-01'), 'day'));
+    var day = ee.Image.constant(current.date().difference(ee.Date('1970-01-01'), 'day')).toFloat();
     var elapsed = day.subtract(previous.select('DOY'));
     var span = next.select('DOY').subtract(previous.select('DOY'));
     var weight = elapsed.divide(span.where(span.eq(0), 1));
