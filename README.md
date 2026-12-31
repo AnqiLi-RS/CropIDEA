@@ -1,5 +1,7 @@
 # CropIDEA
 
+[![License: CC BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-lightgrey.svg)](LICENSE)
+
 **Crop Index-Driven task-specific classifier training on Embedding ARD**
 
 [Paper · Remote Sensing of Environment](https://doi.org/10.1016/j.rse.2026.115846) · [Quick start](#quick-start) · [Large-area example](#large-area-example) · [Heilongjiang maps](#heilongjiang-20222024)
