@@ -54,7 +54,7 @@ The paper evaluates AlphaEarth, Tessera and Embedded Seamless Data. AlphaEarth a
 
 ## Quick start
 
-1. Paste [GEE.txt](GEE.txt) into the [Earth Engine Code Editor](https://code.earthengine.google.com/). Import a district boundary FeatureCollection as `table`, then set `year` and `region`. The cropland mask uses ESRI, ESA WorldCover and a year-specific CLCD asset. Set the CLCD asset path to a readable asset with the same class scheme if necessary.
+1. Paste [GEE.txt](GEE.txt) into the [Earth Engine Code Editor](https://code.earthengine.google.com/). Import a district boundary FeatureCollection as `table`, then set `year` and `region`. 
 2. Run both Drive tasks. Download all embedding tiles for Fujin in 2024 into `inputs/embedding/`. Keep the index GeoTIFF alongside that folder. If the index export is split, mosaic its parts on the original grid first.
 3. Install the dependencies with Python 3.10+ and run the classifier from the repository root.
 
@@ -111,8 +111,7 @@ For optional independent evaluation, add `--validation inputs/reference.csv`. Th
 Export district pairs with a common projected CRS and a common pixel grid across the districts. Train one model per district with the same class order, then combine the resulting maps. The mosaic preserves the first valid pixel in filename order where districts overlap.
 
 ```bash
-python cropidea.py inputs/district_a_GSE_2024.tif inputs/district_a_Index.tif outputs/district_a.tif --kmeans
-python cropidea.py inputs/district_b_GSE_2024.tif inputs/district_b_Index.tif outputs/district_b.tif --kmeans
+python cropidea.py inputs/district_a_GSE_2024.tif inputs/district_a_Index.tif outputs/district_a.tif
 python examples/mosaic.py outputs/province_2024.tif outputs/district_a.tif outputs/district_b.tif
 ```
 
