@@ -112,6 +112,7 @@ Export district pairs with a common projected CRS and a common pixel grid across
 
 ```bash
 python cropidea.py inputs/district_a_GSE_2024.tif inputs/district_a_Index.tif outputs/district_a.tif
+python cropidea.py inputs/district_b_GSE_2024.tif inputs/district_b_Index.tif outputs/district_b.tif
 python examples/mosaic.py outputs/province_2024.tif outputs/district_a.tif outputs/district_b.tif
 ```
 
