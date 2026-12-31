@@ -1,0 +1,299 @@
+var year = 2024
+var baseDate = ee.Date.fromYMD(year, 1, 1);
+var startDate = ee.Date.fromYMD(year, 3, 1);
+var endDate = ee.Date.fromYMD(year, 11, 1);
+var RiceTransStart = ee.Date.fromYMD(year, 4, 1);
+var RiceTransEnd = ee.Date.fromYMD(year, 6, 1);
+var studyArea = table
+var region = ee.String("Fujin")
+
+//--------------------Cropland mask--------------------
+var start = ee.Date.fromYMD(year, 1, 1);
+var end = ee.Date.fromYMD(year, 12, 31);
+var esriLulc = ee.ImageCollection('projects/sat-io/open-datasets/landcover/ESRI_Global-LULC_10m_TS');
+var esri = esriLulc.filterDate(start, end).mosaic().set('year', year).clip(studyArea)
+var ESRI = esri.eq(5).multiply(100).rename('ESRI')
+var ESA = ee.ImageCollection("ESA/WorldCover/v200").filterBounds(table).max().clip(studyArea).eq(40).multiply(100).rename('ESA')
+var srcFolder = 'projects/lulc-datase/assets/LULC_HuangXin/';
+var CLCD = ee.Image(srcFolder+'CLCD_v01_'+year).clip(table).eq(1).multiply(100).rename('CLCD');
+var Landuse=CLCD.add(ESRI).add(ESA).divide(3).gte(50)
+var pixelSum = ee.Image(1).clip(studyArea).reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: studyArea.geometry(),
+  scale: 10,
+  maxPixels: 1e13
+});
+
+print('Total Pixel Sum:', pixelSum);
+
+//--------------------Data preparation--------------------
+var standardBands = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B11', 'B12',
+                     'AOT', 'WVP', 'SCL', 'TCI_R', 'TCI_G', 'TCI_B', 'MSK_CLDPRB', 'MSK_SNWPRB',
+                     'QA10', 'QA20', 'QA60', 'MSK_CLASSI_OPAQUE', 'MSK_CLASSI_CIRRUS', 'MSK_CLASSI_SNOW_ICE']
+var S2_Filtered =  ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED').filterDate(startDate,endDate)
+.filterBounds(studyArea).filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20)).select(standardBands);
+var crs_string = S2_Filtered.first().select('B2').projection().crs().getInfo()
+print (crs_string)
+var S2_noCloud = S2_Filtered.map(cloud_mask)
+var S2_Composition = TemporalComposite(S2_noCloud,startDate,endDate,10)
+var S2_Interpol = LinearInterpol(S2_Composition);
+var S2_Index = S2_Interpol.map(prepare_features)
+
+//--------------------Index preparation--------------------
+var SG_Coeff2 = ee.List([-0.090909064,0.060606077,0.16883118,0.23376624,0.25541127,0.23376624,0.16883118,0.060606077,-0.090909064]);
+var GCC_Smooth = SG_Filter(S2_Index.select('GCC'),SG_Coeff2)
+GCC_Smooth = GCC_Smooth.map(function(image){
+var DOY = ee.Image(ee.Date(image.date()).difference(baseDate,'day')).rename('DOY').toInt16();
+return image.addBands(DOY).clip(studyArea)})
+
+// Maize and soybean phenological windows.
+var peakGCI = GCC_Smooth.qualityMosaic('GCC_fitted').clip(studyArea);
+var TW = peakGCI.select('DOY').subtract(30).addBands(peakGCI.select('DOY').add(60))
+
+var S2_peakIndex = GetPeriodCol(S2_Index.select(['GWCCI','NDCI','DOY']),TW).max()
+var Soybean = S2_peakIndex.select('GWCCI')
+.float().rename('Soybean').clip(studyArea);
+var Maize = S2_peakIndex.select('NDCI')
+.float().rename('Maize').clip(studyArea);
+Map.addLayer(S2_peakIndex.select('NDCI'),{min:0.0, max:1.0, palette:['FFFFFF','2E8B57']},'Maize')
+
+// Export continuous transplanting-window indices for local mixture modeling.
+var riceIndices = S2_Index.filterDate(RiceTransStart, RiceTransEnd)
+    .select(['CIEX', 'CIEY']).median();
+var crop = Maize.addBands(Soybean)
+    .addBands(riceIndices.select('CIEY').rename('Paddy'))
+    .addBands(riceIndices)
+var ClassBand = crop.multiply(10000).toInt16().mask(Landuse).clip(studyArea)
+// Annual satellite embeddings.
+var image1 = ee.ImageCollection('GOOGLE/SATELLITE_EMBEDDING/V1/ANNUAL').filterDate(ee.Date.fromYMD(year, 1, 1), ee.Date.fromYMD(ee.Number(year).add(1), 1, 1)).filterBounds(studyArea)
+      .median().clip(studyArea).multiply(10000).int16().mask(Landuse)
+
+// GeoTIFF exports.
+Export.image.toDrive({
+  "image": image1.mask(Landuse).clip(studyArea),
+  "description":region.cat('_GSE_').cat(year.toString()).getInfo(),
+  "folder":"CropMapping_GSE_img",
+  'region':studyArea.geometry().bounds(),
+  "scale":10,
+  "crs":crs_string,
+  "maxPixels":1e13,
+});
+
+var imgScale = 10
+var imgShape = imgWidthHeight(studyArea,imgScale);
+print("imgShape",imgShape);
+var widthPowerOfTwo = nextPowerOfTwo(imgShape[0]);
+var heightPowerOfTwo = nextPowerOfTwo(imgShape[1]);
+print('Width (next power of 2):', widthPowerOfTwo);
+print('Height (next power of 2):', heightPowerOfTwo);
+
+Export.image.toDrive({
+  "image": ClassBand.addBands(Landuse).mask(Landuse).clip(studyArea).toInt16(),
+  "description":region.cat('_Index').getInfo(),
+  "folder":"CropMapping_GSE_img",
+  'region':studyArea.geometry().bounds(),
+  "scale":10,
+  "crs":crs_string,
+  "maxPixels":1e13,
+  'fileDimensions':[widthPowerOfTwo,heightPowerOfTwo]
+});
+
+// Build consecutive median composites with a timestamp on each interval.
+function TemporalComposite(series, start, end, interval) {
+  var count = end.difference(start, 'day').divide(interval).ceil();
+  var empty = ee.Image(series.first()).float().updateMask(0);
+  return ee.ImageCollection.fromImages(ee.List.sequence(0, count.subtract(1)).map(function(i) {
+    var left = start.advance(ee.Number(i).multiply(interval), 'day');
+    var right = left.advance(interval, 'day');
+    var subset = series.filterDate(left, right);
+    var image = ee.Image(ee.Algorithms.If(subset.size().gt(0), subset.median().float(), empty));
+    return image.set('system:time_start', left.millis());
+  }));
+}
+
+// Fill gaps using the nearest available observations before and after each date.
+function LinearInterpol(series) {
+  series = series.sort('system:time_start');
+  var names = ee.Image(series.first()).bandNames();
+  var count = series.size();
+  var images = series.toList(count);
+  var first = ee.Image(images.get(0));
+  var last = ee.Image(images.get(-1));
+  var head = series.reduce(ee.Reducer.firstNonNull()).rename(names)
+      .set('system:time_start', first.date().millis());
+  var tail = series.reduce(ee.Reducer.lastNonNull()).rename(names)
+      .set('system:time_start', last.date().millis());
+  images = images.set(0, head).set(count.subtract(1), tail);
+  var dated = images.map(function(item) {
+    var image = ee.Image(item).float();
+    var day = ee.Image.constant(image.date().difference(ee.Date('1970-01-01'), 'day'));
+    return image.addBands(day.updateMask(image.select(0).gt(-10000)).rename('DOY'));
+  });
+  var datedNames = names.add('DOY');
+  var interpolated = ee.List.sequence(1, count.subtract(2)).map(function(i) {
+    i = ee.Number(i);
+    var current = ee.Image(images.get(i)).float();
+    var previous = ee.ImageCollection.fromImages(dated.slice(0, i.add(1)))
+        .reduce(ee.Reducer.lastNonNull()).rename(datedNames);
+    var next = ee.ImageCollection.fromImages(dated.slice(i))
+        .reduce(ee.Reducer.firstNonNull()).rename(datedNames);
+    var day = ee.Image.constant(current.date().difference(ee.Date('1970-01-01'), 'day'));
+    var elapsed = day.subtract(previous.select('DOY'));
+    var span = next.select('DOY').subtract(previous.select('DOY'));
+    var weight = elapsed.divide(span.where(span.eq(0), 1));
+    var before = previous.select(names);
+    var after = next.select(names);
+    var estimate = before.add(after.subtract(before).multiply(weight));
+    return current.unmask(estimate).set('system:time_start', current.date().millis());
+  });
+  return ee.ImageCollection.fromImages(interpolated.insert(0, head).add(tail));
+}
+
+// Apply the centered Savitzky-Golay kernel, repeating the nearest endpoint at the edges.
+function SG_Filter(series, coefficients) {
+  series = series.sort('system:time_start');
+  var count = series.size();
+  var images = series.toList(count);
+  var radius = coefficients.size().subtract(1).divide(2);
+  var offsets = ee.List.sequence(0, coefficients.size().subtract(1));
+  return ee.ImageCollection.fromImages(ee.List.sequence(0, count.subtract(1)).map(function(i) {
+    i = ee.Number(i);
+    var weighted = offsets.map(function(offset) {
+      offset = ee.Number(offset);
+      var index = i.add(offset).subtract(radius).max(0).min(count.subtract(1));
+      return ee.Image(images.get(index)).multiply(ee.Number(coefficients.get(offset)));
+    });
+    var center = ee.Image(images.get(i));
+    return ee.ImageCollection.fromImages(weighted).sum().rename('GCC_fitted')
+        .set('system:time_start', center.get('system:time_start'));
+  }));
+}
+
+function GetPeriodCol(TimeSeries,GetPeriod){
+  TimeSeries = TimeSeries.map(function(img){
+    var curDOY = img.select('DOY').add(0.01);
+    var PeriodTag = GetPeriod.select([0]).lt(curDOY).and(GetPeriod.select([1]).gt(curDOY));
+    return img.float().mask(PeriodTag).copyProperties(img);
+  });
+  return TimeSeries;
+}
+
+function cloud_mask(image){
+  // QA60 bits 10 and 11 flag clouds and cirrus.
+  var qa = image.select('QA60');
+  var cloudBitMask = 1 << 10;
+  var cirrusBitMask = 1 << 11;
+  var cloudProb = image.select('MSK_CLDPRB');
+  var snowProb = image.select('MSK_SNWPRB');
+  var cloud = cloudProb.lt(5);
+  var snow = snowProb.lt(5);
+  var scl = image.select('SCL');
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+      .and(qa.bitwiseAnd(cirrusBitMask).eq(0))
+      .and(cloud.and(snow))
+      .and(scl.neq(1)).and(scl.neq(2)).and(scl.neq(3)).and(scl.neq(8)).and(scl.neq(9)).and(scl.neq(10)).and(scl.neq(11))
+      .rename("S_mask");
+  return image.updateMask(mask.and(Landuse)).clip(studyArea);
+}
+
+function prepare_features(img){
+  var image_ref = img
+  var image = img.divide(10000).float();
+  var NDVI = image.normalizedDifference(['B8','B4']).float().rename('NDVI');
+  var LSWI = image.expression(
+  "(NIR - SWIR)/(NIR + SWIR)"
+  ,{  NIR:image.select("B8"),
+      SWIR:image.select("B11"),
+    }).float().rename("LSWI");
+  var EVI = image.expression(
+    "2.5*(nir - red)/(nir + 6*red - 7.5*blue + 1.0)",
+    { "nir":  image.select("B8"),
+      "red":  image.select("B4"),
+      "blue": image.select("B2")}).rename("EVI").float();
+  var GWCCI = image.expression(
+  "(NIR - Red)/(NIR + Red)*swir1",
+    {  Red:image.select("B4"),
+      NIR:image.select("B8"),
+      swir1:image.select("B11"),
+    }).float().rename("GWCCI");
+  var GCC = image.expression(
+    "green/(blue+red+green)",
+    { "blue":  image.select("B2"),
+      "red":  image.select("B4"),
+      "green": image.select("B3")
+    }).rename("GCC").float();
+  var CIEx = image.expression(
+    "2.7689*swir6 + 1.7517*nir + 1.1302*red",
+    { "nir":  image.select("B8"),
+      "red":  image.select("B4"),
+      "swir6": image.select("B11")
+    }).rename("CIEx").float()
+  var CIEy = image.expression(
+    "swir6 + 4.5907*nir + 0.0601*red",
+    { "nir":  image.select("B8"),
+      "red":  image.select("B4"),
+      "swir6": image.select("B11")
+    }).rename("CIEy").float()
+  var CIEz = image.expression(
+    "0.0565*nir + 5.5943*red",
+    { "nir":  image.select("B8"),
+      "red":  image.select("B4"),
+      "swir6": image.select("B11")
+    }).rename("CIEz").float()
+  var GRVI = image.expression(
+    "(green-red)/(green+red)",
+    { "green": image.select("B3"),
+      "red":  image.select("B4")
+    }).rename("GRVI").float()
+  var NDCI = image.expression(
+    "2.5*(1-swir6-green)/(1-swir6+7.5*re1+1)",
+    { "green": image.select("B3"),
+      "red":  image.select("B4"),
+      "re1":  image.select("B5"),
+      "swir6": image.select("B11")
+    }).rename("NDCI").float()
+  var DOY = ee.Image(ee.Date(image_ref.date()).difference(baseDate,'day')).rename('DOY').toInt16();
+  var CIEX = CIEx.divide(CIEx.add(CIEy).add(CIEz)).rename('CIEX')
+  var CIEY = CIEy.divide(CIEx.add(CIEy).add(CIEz)).rename('CIEY')
+  return image.addBands(NDVI).addBands(LSWI).addBands(EVI).addBands(CIEY).addBands(CIEX).addBands(GWCCI).addBands(NDCI).addBands(GCC).addBands(DOY)
+  .select(['B3','B4','B2','NDVI','NDCI','GWCCI','CIEX','CIEY','LSWI','EVI','GCC','DOY']).clip(studyArea)
+  .copyProperties(image_ref).set({"system:time_start": image_ref.get("system:time_start"),
+  "system:time_end": image_ref.get("system:time_end"),
+  "system:footprint": image_ref.get("system:footprint"),
+  "system:asset_size": image_ref.get("system:asset_size")})
+}
+
+function nextPowerOfTwo(value) {
+  return Math.pow(2, Math.ceil(Math.log(value) / Math.log(2)));
+}
+
+function imgWidthHeight(imgShp,pixelScale){
+
+  if (!(imgShp instanceof ee.Geometry || imgShp instanceof ee.Feature || imgShp instanceof ee.FeatureCollection)) {
+    throw new Error('Input must be a Geometry, Feature, or FeatureCollection.');
+  }
+
+  if (imgShp instanceof ee.FeatureCollection) {
+    imgShp = imgShp.geometry();
+  } else if (imgShp instanceof ee.Feature) {
+    imgShp = imgShp.geometry();
+  }
+
+  var bounds = imgShp.bounds();
+
+  var coords = ee.List(bounds.coordinates().get(0));
+
+  var point_leftDown = ee.Geometry.Point(coords.get(0));
+  var point_rightDown = ee.Geometry.Point(coords.get(1));
+  var point_leftUp = ee.Geometry.Point(coords.get(3));
+
+  var imgWidth = point_leftDown.distance(point_rightDown);
+
+  var imgHeight = point_leftDown.distance(point_leftUp);
+
+  var widthPixels = imgWidth.divide(pixelScale);
+  var heightPixels = imgHeight.divide(pixelScale);
+
+  return [widthPixels.getInfo(),heightPixels.getInfo()];
+
+}
